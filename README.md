@@ -14,6 +14,7 @@ QQ增强插件：贴表情、点赞、撤回、禁言、戳一戳、引用回复
 - **引用回复**：`ReplyRecent`——双模式：默认引用某人最近一条（targetId 可省略自动推断会话）；也可直接传真实 replyToId 引用指定消息。旧 `SendReplyMessage` 已并入删除
 - **合并转发**：`ForwardRecent`（转发最近N条，免ID，缓存不足自动回拉历史补齐。混合节点：文本/图片/语音/视频/表情走完整CQ码内容节点原样重发；文件/嵌套转发/引用/卡片/音乐走真实消息ID节点结构完整保留；含 bot 自己发的消息且显示真实QQ昵称）+ `SendForwardById` + `SendForwardNew`（均支持群聊/私聊）
 - **点歌/音乐卡片**：`SendMusicCard platform=search musicId=歌名`（也可 `platform=163/qq/kugou/migu/kuwo` 传平台原生ID原样透传）。样式由配置「音乐卡片样式」决定（默认 `custom`）：`custom` 自定义卡片 / `record` 语音条（需网易云歌曲ID与直链，只对 `search/163` 生效）；其它平台一律发原生卡片。被协议端**明确拒绝**时会按 163→custom→record 自动降级一次；超时（10秒未收到响应）不会重发，卡片可能已发出，请先用 QGetMessages 确认
+- **B站视频卡片 / 通用分享卡**：`SendMusicCard platform=bilibili musicId=<BV号或视频链接>` 发 B站视频卡（是否走签名由「B站卡片走签名」控制，关闭时回退自建 news 卡）；`SendShareCard url=...` 把任意 http/https 网页做成 QQ 分享卡（标题/描述/预览图可自动抓取）
 - **感知通知**：被禁言/解禁、新成员进群、被戳（决策提示）、被赞资料卡（可回赞）、群消息被贴表情（自己消息被贴 / 他人消息被贴按开关分流，无法判定归属时不打扰）
 - **消息ID查询**：`QGetMessages`（纯查询工具，含防抖：同会话15秒内超2次拒绝），实时捕获 + 历史回拉双来源，含 bot 自己发的消息
 - **私聊输入中状态**
@@ -304,6 +305,24 @@ QQ 消息 ID 通常是负数（部分协议端为 int32 哈希，同样可能为
 - **新增互动提示**（官方消息过滤同款 ChatSend 钩子）：收到 QQ 消息时在末尾附加提示，提醒 AI 可随手贴表情/引用/戳一戳/点赞。配置项可开关、调概率（默认 100%）、自定义文本
 
 ## 更新日志
+
+### 4.10.4
+
+**适配 Alife v5.8.4 / 新版 QChat 连接架构（双向兼容旧版）**
+
+- **QChat 连接获取重写**：v5.8+ 的 `QChatService` 移除了 `oneBotClient` 字段，改为 `private QChatConnection connection`，当前后端在 `connection.Active`。`GetClient()` 现在优先反射 `connection.Active`，并保留旧 `oneBotClient` 字段回退；v5.8.4 与旧版均可编译/运行。
+- **生命周期修复**：新版连接在 `OnStart` 异步建立，`OnAwake` 时 `Active` 为空。移除了“拿不到客户端就直接 return”的早退，`ChatBot.ChatSend` / 输入中状态钩子始终注册；事件订阅改为 `OnUpdate` 持续对齐当前 `Active` 后端（支持延迟连接、重连、OneBot ↔ QQ 官方机器人切换），并保持订阅在官方处理链末尾。
+- **QQ 官方机器人降级**：`Active` 不是 OneBot 时安全降级（消息增强仍工作，OneBot 专属功能提示不可用），不再空引用。
+- **新框架细节兼容**：
+  - 新 `OneBotClient.CallActionAsync` 超时抛 `TimeoutException`（旧版 `TaskCanceledException`）→ 全部超时提示捕获同步兼容；
+  - 新 `OneBotPokeEvent.SenderId` 通过反射读取，旧版回退 `RawJson.sender_id`；
+  - 新 `Interactor` 消息标签改为缩写 `[源(QCS)]` → 戳回执剥离支持新旧标签；
+  - 新 `ReadAsync` 引用格式使用中文引号 → 回引提示同时识别 `对“…”` 与 `对"…`；
+  - 私聊历史追新同时带 `message_id + reverse_order=false`（SnowLuma）与 `message_seq`（NapCat）；
+  - `OnStart` 回复格式规则扩展补上遗漏的 `SendShareCard`；
+  - `OnDestroy` 仅在 QChat 仍存活时恢复官方规则，避免 QChat 已销毁后留下幽灵规则（扩展规则始终移除）。
+  - 长期运行内存收敛：QGetMessages 防抖字典、戳一戳防刷窗口、待回应戳列表、戳回执剔除记录定期清理；撤回 ID 表硬上限 2000；输入中状态 CTS 在所有退出路径释放，`TypingIndicatorEnabled` 与 `SocialPrompt` 支持热配置。
+- **验证**：Alife v5.8.4 与 v5.4.x 双版本编译 **0 error / 0 warning**；既有真值表 **277/277** 通过（新/旧 QChat 桩各一轮）；新增新 QChat 生命周期/官方机器人降级/中文引用/热配置/热重载/输入中 CTS 清理专项 **16/16** 通过。
 
 ### 4.10.3
 

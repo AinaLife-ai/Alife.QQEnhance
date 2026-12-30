@@ -106,7 +106,7 @@ public class QQEnhanceConfig
     public bool ShareCardEnabled { get; set; } = true;
 
     [DisplayName("B站卡片")]
-    [Description("启用发送B站视频卡片（platform=bilibili 传 BV 号）。使用 QQ 通用图文卡（news）自行构造，不依赖任何签名服务与协议端白名单；如需关闭可在此禁用")]
+    [Description("启用发送B站视频卡片（platform=bilibili 传 BV 号）；具体走签名还是自建 news 卡由「B站卡片走签名」决定；关闭后禁用该功能")]
     public bool BiliCardEnabled { get; set; } = true;
 
     [DisplayName("互动提示")]
@@ -120,7 +120,7 @@ public class QQEnhanceConfig
     [DisplayName("互动提示文本")]
     [Description("附加在消息末尾的提示内容，可自定义。支持占位符：{scope}=群号或对方QQ、{type}=group或private、{uin}=发言人QQ、{nick}=发言人昵称、{poke}=戳一戳函数名（自动区分群聊/私聊）、{pokeargs}=戳一戳参数（自动区分群聊/私聊）")]
     public string InteractionHintText { get; set; } =
-        "(可随手互动：ReplyRecent targetid={scope} messagetype={type} target={uin} 引用{nick}这条 / SetEmojiRecent target={uin} 贴表情 / {poke} {pokeargs} 戳一戳 / SendQQLikes qq={uin} 点赞——都是完整回应，无需说明)";
+        "(可随手互动：ReplyRecent targetId={scope} messageType={type} target={uin} 引用{nick}这条 / SetEmojiRecent target={uin} 贴表情 / {poke} {pokeargs} 戳一戳 / SendQQLikes qq={uin} 点赞——都是完整回应，无需说明)";
 
     [DisplayName("被引用/被@回引提示")]
     [Description("当有人引用bot的消息或@bot时，在提示末尾追加一句回引建议（不含消息内容，省token），引导bot用引用回复回应")]
@@ -263,12 +263,61 @@ public class QQEnhanceModule(
     /// <summary>幼央工具箱模块的完整类型名</summary>
     private const string YuYangModuleId = "YuYang.QQTools.QQToolsModule";
 
-    // QChatService 未公开 OneBotClient，通过反射获取（不修改官方代码）
+    /// <summary>QChat 插件热重载后容器里会出现新的 QChatService 实例；优先取当前活动容器实例，
+    /// 避免本模块仍引用已销毁的旧实例（旧实例销毁令牌已取消时尤其重要）。</summary>
+    private QChatService GetCurrentQChatService()
+    {
+        try
+        {
+            List<QChatService> services = ChatActivity?.Container?.Instances
+                .OfType<QChatService>().ToList() ?? new List<QChatService>();
+            if (services.Count > 0)
+            {
+                foreach (QChatService service in services)
+                {
+                    try
+                    {
+                        if (!service.DestroyCancellationToken.IsCancellationRequested)
+                            return service;
+                    }
+                    catch { /* 已释放实例：继续找下一个 */ }
+                }
+                return services[0];
+            }
+        }
+        catch { }
+        return qChatService;
+    }
+
+    // QChat v5.8+ 不再有 oneBotClient 字段，改由 private QChatConnection.Active 暴露当前后端；
+    // 同时保留旧字段回退。只用 OneBotClient 类型，避免对 v5.8 新增的 IOneBotClient 产生硬依赖。
     private OneBotClient? GetClient()
     {
-        FieldInfo? field = typeof(QChatService).GetField("oneBotClient",
-            BindingFlags.NonPublic | BindingFlags.Instance);
-        return field?.GetValue(qChatService) as OneBotClient;
+        try
+        {
+            QChatService qchat = GetCurrentQChatService();
+            FieldInfo? connectionField = typeof(QChatService).GetField("connection",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            object? connection = connectionField?.GetValue(qchat);
+            if (connection != null)
+            {
+                object? active = connection.GetType()
+                    .GetProperty("Active", BindingFlags.Public | BindingFlags.Instance)
+                    ?.GetValue(connection);
+                if (active is OneBotClient oneBot)
+                    return oneBot;
+                if (active != null)
+                    return null; // 例如 QQ 官方机器人后端：没有 OneBotClient
+            }
+
+            FieldInfo? legacyField = typeof(QChatService).GetField("oneBotClient",
+                BindingFlags.NonPublic | BindingFlags.Instance);
+            return legacyField?.GetValue(qchat) as OneBotClient;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private string? _botNickname;
@@ -355,7 +404,7 @@ public class QQEnhanceModule(
             await client.CallActionAsync<object>(action, @params);
             return null; // 成功
         }
-        catch (TaskCanceledException)
+        catch (Exception e) when (e is TaskCanceledException or TimeoutException)
         {
             return $"{feature}请求超时（10秒未收到响应）。操作可能已生效，请稍后用 QGetMessages 检查确认，不要重复操作";
         }
@@ -411,6 +460,15 @@ public class QQEnhanceModule(
             long cutoff = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 3600;
             foreach (KeyValuePair<long, long> kv in _recalledIds)
                 if (kv.Value < cutoff) _recalledIds.TryRemove(kv.Key, out _);
+            // 极端高频撤回时 1 小时内也可能超过 2000：再按时间淘汰最旧条目，保证硬上限。
+            if (_recalledIds.Count > 2000)
+            {
+                foreach (KeyValuePair<long, long> kv in _recalledIds
+                             .OrderBy(kv => kv.Value)
+                             .Take(_recalledIds.Count - 2000)
+                             .ToList())
+                    _recalledIds.TryRemove(kv.Key, out _);
+            }
         }
     }
 
@@ -595,9 +653,9 @@ public class QQEnhanceModule(
 
     // ==================== 历史消息回拉补齐（缓存不足时自动调用，message_id 为真实可用ID） ====================
 
-    /// <summary>回拉群/私聊历史消息写入缓存。返回新增条数。只取 message_id 字段（不要与分页参数 message_seq 混淆）。
-    /// 私聊特殊处理：get_friend_msg_history 不传 message_seq 时实测可能返回陈旧页（最新消息是数天前，
-    /// 导致私聊"最近一条"定位到旧消息）—— NapCat 传 message_seq 会返回该条之后（更新）的消息，
+    /// <summary>回拉群/私聊历史消息写入缓存。返回新增条数。只取 message_id 字段（不要与分页参数混淆）。
+    /// 私聊特殊处理：部分协议端无锚点调用可能返回陈旧页（最新消息是数天前），导致"最近一条"定位到旧消息——
+    /// SnowLuma 用 message_id + reverse_order=false 从锚点向前追新，NapCat 用 message_seq；
     /// 因此私聊在常规拉取后，用缓存中该会话已知最大 message_id 为锚点前向追新，直至追上最新或翻页上限</summary>
     private async Task<(bool ok, int added)> BackfillHistoryAsync(long groupId, long userId, int count)
     {
@@ -667,8 +725,10 @@ public class QQEnhanceModule(
                         .Where(m => m.GroupId == 0 && m.PeerId == userId)
                         .Select(m => m.MessageId).DefaultIfEmpty(0).Max();
                     if (anchor == 0) break;
+                    // SnowLuma 用 message_id + reverse_order=false 取锚点及更新消息；
+                    // NapCat 仍用 message_seq。未知字段会被协议端忽略，两者同时带以兼容新旧实现。
                     JsonElement fwd = await client.CallActionAsync<JsonElement>("get_friend_msg_history",
-                        new { user_id = userId, message_seq = anchor.ToString(), count = 50 });
+                        new { user_id = userId, message_id = anchor, message_seq = anchor.ToString(), reverse_order = false, count = 50 });
                     var (fAdded, fMax) = ParsePage(fwd);
                     total += fAdded;
                     if (fAdded > 0)
@@ -762,11 +822,25 @@ public class QQEnhanceModule(
         return 0;
     }
 
+    /// <summary>v5.8+ 把 sender_id 映射到了 OneBotPokeEvent.SenderId；旧版没有该属性，用反射读取以保持双向兼容。</summary>
+    private static long TryReadPokeSenderId(OneBotBaseEvent ev, OneBotNoticeEvent notice)
+    {
+        try
+        {
+            PropertyInfo? prop = ev.GetType().GetProperty("SenderId", BindingFlags.Public | BindingFlags.Instance);
+            if (prop?.GetValue(ev) is long senderId && senderId != 0)
+                return senderId;
+        }
+        catch { /* 旧版/异常报文回退 RawJson */ }
+        return TryReadSenderId(notice.RawJson);
+    }
+
     /// <summary>尝试把“我方戳动作回执”从官方私聊缓冲里摘掉：缓冲区被摘空后，官方 FlushPrivateMessage 会
     /// 直接 return（Count==0），于是不再因为自己的动作多触发一轮对话。
     /// 只在能精确匹配（整行等于“戳了戳 {被戳者}”）时删一条；任何异常或结构不符都静默放弃——
     /// 放弃时仍有 ChatSend 内容剔除兜底，不会出现方向错误的脏内容</summary>
     private List<System.Collections.IDictionary>? _stateContainers;
+    private QChatService? _stateContainersOwner;
     private DateTime _containerWarnAt = DateTime.MinValue;
     private DateTime _dropFailWarnAt = DateTime.MinValue;
     private readonly List<(long Peer, long Target, DateTime Until)> _pendingEchoDrops = new();
@@ -775,7 +849,10 @@ public class QQEnhanceModule(
     /// 这样官方改字段名也不会失效；一个都找不到时留一次告警，便于从日志一眼看出是版本不匹配</summary>
     private List<System.Collections.IDictionary> GetStateContainers()
     {
-        if (_stateContainers != null) return _stateContainers;
+        QChatService qchat = GetCurrentQChatService();
+        if (_stateContainers != null && ReferenceEquals(_stateContainersOwner, qchat))
+            return _stateContainers;
+        _stateContainersOwner = qchat;
         List<System.Collections.IDictionary> found = new();
         try
         {
@@ -786,7 +863,7 @@ public class QQEnhanceModule(
                 Type[] args = f.FieldType.GetGenericArguments();
                 if (args.Length != 2 || args[0] != typeof(long)) continue;
                 if (args[1].GetProperty("MessageBuffer") == null) continue;
-                if (f.GetValue(qChatService) is System.Collections.IDictionary dict) found.Add(dict);
+                if (f.GetValue(qchat) is System.Collections.IDictionary dict) found.Add(dict);
             }
         }
         catch (Exception e)
@@ -881,18 +958,19 @@ public class QQEnhanceModule(
             _pendingEchoDrops.Add((peerId, targetId, DateTime.Now.AddSeconds(1.5)));
         }
 
+        CancellationToken lifetime = DestroyCancellationToken;
         _ = Task.Run(async () =>
         {
             try
             {
                 for (int i = 0; i < 12; i++)
                 {
-                    await Task.Delay(5);
+                    await Task.Delay(5, lifetime);
                     if (TryStripPokeEchoFromBuffers(peerId, targetId)) { ClearPendingEchoDrop(peerId, targetId); return; }
                 }
                 foreach (int delay in new[] { 40, 100, 200, 350 })
                 {
-                    await Task.Delay(delay);
+                    await Task.Delay(delay, lifetime);
                     if (TryStripPokeEchoFromBuffers(peerId, targetId)) { ClearPendingEchoDrop(peerId, targetId); return; }
                 }
                 if (DateTime.Now - _dropFailWarnAt > TimeSpan.FromSeconds(30))
@@ -901,6 +979,7 @@ public class QQEnhanceModule(
                     logger.LogWarning("戳回执未能摘除（官方已抢先 flush）——本次会多一轮对话；内容已由 ChatSend 清理，并已提示 AI 无需回应");
                 }
             }
+            catch (OperationCanceledException) { }
             catch (Exception e)
             {
                 logger.LogDebug(e, "延时摘除戳回执失败（忽略）");
@@ -992,7 +1071,8 @@ public class QQEnhanceModule(
                 continue;
             }
             // 新的注入块开始且不是私聊标签 ⇒ 其后散行不属于任何私聊块
-            if (line.IndexOf("[消息来源(", StringComparison.Ordinal) >= 0) { currentPeer = 0; continue; }
+            if (line.IndexOf("[消息来源(", StringComparison.Ordinal) >= 0 ||
+                line.IndexOf("[源(", StringComparison.Ordinal) >= 0) { currentPeer = 0; continue; }
             if (currentPeer == 0) continue;
 
             string text = line.TrimEnd('\r').Trim();
@@ -1021,7 +1101,7 @@ public class QQEnhanceModule(
 
     protected override Task OnAwake()
     {
-        loggerStaticForInfo ??= logger;
+        loggerStaticForInfo = logger;
 
         bool yuYangActive = IsYuYangActive();
         if (yuYangActive)
@@ -1042,13 +1122,13 @@ public class QQEnhanceModule(
         string explanation = yuYangActive
             ? """
                 使用规则：
-                - 已检测到 YuYang.QQTools（幼央工具箱）接管：戳一戳、引用回复、点赞、贴表情、撤回、输入中 请调用幼央的函数；本插件负责：禁言(GroupBan)、音乐卡片(SendMusicCard)、合并转发(ForwardRecent/SendForwardById/SendForwardNew)、消息ID查询(QGetMessages)、戳回决策(PokeBack)、感知通知。
+                - 已检测到 YuYang.QQTools（幼央工具箱）接管：戳一戳、引用回复、点赞、贴表情、撤回、输入中 请调用幼央的函数；本插件负责：禁言(GroupBan)、音乐卡片(SendMusicCard)、分享卡(SendShareCard)、合并转发(ForwardRecent/SendForwardById/SendForwardNew)、消息ID查询(QGetMessages)、戳回决策(PokeBack)、感知通知。
                 - QQ消息ID通常是负数，编造必败；要操作某条消息先用 QGetMessages 获取真实ID。
                 """
             : """
                 使用规则：
                 - 消息ID禁止编造，必须来自 QGetMessages 或 DeleteMsgRecent list=true 列表；贴表情/引用/撤回默认 target+index 一步到位，无需先查ID。
-                - 发送类函数（引用回复/合并转发/音乐卡片）成功即已完成发送，不要再用 QChat 发重复确认；音乐卡片发送较慢，超时先 QGetMessages 确认再决定是否重发。
+                - 发送类函数（引用回复/合并转发/音乐卡片/分享卡）成功即已完成发送，不要再用 QChat 发重复确认；音乐卡片发送较慢，超时先 QGetMessages 确认再决定是否重发。
                 - 被戳后系统会提示，用 PokeBack 回戳或忽略。
                 - 贴表情 emojiId 常用：201=点赞 264=捂脸 182=笑哭 271=吃瓜 179=doge 268=问号脸；完整对照表用 SetEmojiRecent emojiId=0 查看，按需取用别总用同一个。
                 """;
@@ -1062,26 +1142,15 @@ public class QQEnhanceModule(
             Configuration.DocumentAlwaysResident ? DocumentMode.Explicit : DocumentMode.Implicit,
             DestroyCancellationToken);
 
-        // 常驻社交风格提示（可在配置中自定义/清空）
-        if (!string.IsNullOrWhiteSpace(Configuration.SocialPrompt))
-            interactor.Prompt(Configuration.SocialPrompt);
+        // 常驻社交风格提示（可在配置中自定义/清空；OnUpdate 检测热配置变化）
+        ApplySocialPrompt();
 
-        OneBotClient? client = GetClient();
-        if (client == null)
-        {
-            logger.LogWarning("无法获取 OneBotClient，QQ增强功能不可用（请确认已启用QQ聊天模块）");
-            return Task.CompletedTask;
-        }
+        // QChat v5.8+ 的连接在 OnStart/OnUpdate 才出现；事件订阅在 OnUpdate 中持续确保。
 
-        // 始终订阅官方连接事件：引用段提取（被引用消息真实ID）、感知通知都走这里——不开第二条WS
-        client.EventReceived += OnEventReceived;
-
-        // 输入中状态：幼央接管时自动让位（避免双插件同时发 set_input_status）
-        if (Configuration.TypingIndicatorEnabled && !ShouldDelegate())
-        {
-            ChatBot.ChatSent += OnChatSent;
-            ChatBot.ChatOver += OnChatOver;
-        }
+        // 输入中状态：钩子始终注册，开关/幼央接管状态在 OnChatSent 里按实时配置判断，
+        // 这样热配置切换 TypingIndicatorEnabled 也能立即生效。
+        ChatBot.ChatSent += OnChatSent;
+        ChatBot.ChatOver += OnChatOver;
 
         // 回执剔除：挂到官方消息过滤钩子（ChatBot.ChatSend）——剔除“我方戳动作回执”被官方渲染出的那行，
         // 必须在互动提示之前执行（先清干净再附加提示）
@@ -1090,10 +1159,58 @@ public class QQEnhanceModule(
         // 互动提示：挂到官方消息过滤同款钩子（ChatBot.ChatSend），收到QQ消息时按概率附加提示
         ChatBot.ChatSend += OnChatSendHint;
 
-        _ = FetchBotNicknameAsync(client);
-
-
+        EnsureBackendSubscription();
         return Task.CompletedTask;
+    }
+
+    private OneBotClient? _subscribedClient;
+    private bool _backendUnavailableLogged;
+    private bool _eventOrderFixed;
+
+    /// <summary>QChat 的连接/后端会延迟建立、重连、甚至在 OneBot 与 QQ 官方机器人间切换。
+    /// 每次 OnUpdate 对齐当前 Active 后端，避免只订阅一次后断线/换端就失效。</summary>
+    private void EnsureBackendSubscription()
+    {
+        OneBotClient? active = GetClient();
+        if (ReferenceEquals(active, _subscribedClient))
+        {
+            if (active != null && _botNickname == null)
+                _ = FetchBotNicknameAsync(active);
+            return;
+        }
+
+        if (_subscribedClient != null)
+            _subscribedClient.EventReceived -= OnEventReceived;
+
+        _subscribedClient = active;
+        _eventOrderFixed = false;
+        _botNickname = null;
+        _botNicknameLastTry = DateTime.MinValue;
+
+        if (active != null)
+        {
+            active.EventReceived -= OnEventReceived;
+            active.EventReceived += OnEventReceived;
+            _backendUnavailableLogged = false;
+            _ = FetchBotNicknameAsync(active);
+            logger.LogDebug("QQ增强：已订阅 OneBot 事件");
+        }
+        else if (!_backendUnavailableLogged)
+        {
+            _backendUnavailableLogged = true;
+            logger.LogInformation("QQ增强：等待 OneBot 连接，连接后自动启用 QQ 增强功能");
+        }
+    }
+
+    private string _appliedSocialPrompt = "";
+
+    /// <summary>社交风格提示热配置：配置对象属性变化后下一次 OnUpdate 即可刷新提示词，无需重载。</summary>
+    private void ApplySocialPrompt()
+    {
+        string desired = Configuration.SocialPrompt ?? "";
+        if (desired == _appliedSocialPrompt) return;
+        _appliedSocialPrompt = desired;
+        interactor.Prompt(desired);
     }
 
     /// <summary>官方QChat纠错规则要求"QQ消息输入必须输出QChat标签"，与QQ增强发送类函数冲突（用ReplyRecent回复后会触发纠错→AI又发一条重复确认）。
@@ -1101,6 +1218,83 @@ public class QQEnhanceModule(
     private MessageReplyRule? _originalQChatRule;
     /// <summary>本插件添加的扩展版规则（恢复时只移除它，不按名字批量删）</summary>
     private MessageReplyRule? _extendedQChatRule;
+    /// <summary>原规则所属的 QChatService 实例；热重载换实例后不能把旧规则恢复回去</summary>
+    private QChatService? _originalQChatService;
+
+    private static readonly string[] QChatRuleFunctions = [
+        "ReplyRecent", "ForwardRecent", "SendForwardById", "SendForwardNew",
+        "SendMusicCard", "SendShareCard", "QGetMessages", "SetEmojiRecent", "DeleteMsgRecent",
+        "SendQQLikes", "PokeGroupMember", "PokePrivateMember", "PokeBack", "GroupBan"
+    ];
+
+    /// <summary>把官方 QChat 回复格式规则替换为“原规则 OR 本插件函数”的扩展版；只移除传入的 orig 实例。</summary>
+    private void ExtendQChatRule(List<MessageReplyRule> rules, MessageReplyRule orig)
+    {
+        MessageReplyRule extended = new MessageReplyRule {
+            Name = orig.Name,
+            InputMatching = orig.InputMatching,
+            OutputMatching = output => orig.OutputMatching(output) ||
+                QChatRuleFunctions.Any(f => output.Contains(f, StringComparison.OrdinalIgnoreCase)),
+            CorrectionMessage = orig.CorrectionMessage
+        };
+        // 先注册扩展规则再移除原规则：即使注册抛异常，也不会把官方规则弄丢。
+        messageFilterService.AddMessageReplyRule(extended, DestroyCancellationToken);
+        rules.Remove(orig);
+        _extendedQChatRule = extended;
+        bool applied = messageFilterService.MessageReplyRules.Any(r =>
+            string.Equals(r.Name, orig.Name, StringComparison.OrdinalIgnoreCase) &&
+            r.OutputMatching("QQEnhance-SendMusicCard-探测"));
+        if (applied)
+            logger.LogInformation("QQ增强：已扩展QChat回复格式规则，使用QQ增强函数回复不再触发格式纠正（自检通过）");
+        else
+            logger.LogWarning("QQ增强：回复格式规则替换未生效（官方 MessageFilter 实现可能已变化）——" +
+                "使用本插件函数回复时可能仍被纠正，不影响其它功能");
+    }
+
+    /// <summary>QChat 插件热重载会注销旧规则并注册新规则；OnUpdate 检测并重新扩展，避免旧扩展规则残留或新规则未扩展。</summary>
+    private void EnsureQChatRuleExtension()
+    {
+        if (messageFilterService.MessageReplyRules is not List<MessageReplyRule> rules) return;
+
+        MessageReplyRule? currentOriginal = _originalQChatRule;
+        MessageReplyRule? currentExtended = _extendedQChatRule;
+
+        // 新出现的官方 QChat 规则（不是当前原规则，也不是我们自己的扩展规则）
+        MessageReplyRule? newOriginal = rules.FirstOrDefault(r =>
+            string.Equals(r.Name, "QChatService", StringComparison.OrdinalIgnoreCase) &&
+            !ReferenceEquals(r, currentOriginal) &&
+            !ReferenceEquals(r, currentExtended));
+
+        if (newOriginal != null)
+        {
+            if (currentExtended != null) rules.Remove(currentExtended);
+            if (currentOriginal != null && !ReferenceEquals(currentOriginal, newOriginal))
+                rules.Remove(currentOriginal);
+            _originalQChatRule = newOriginal;
+            _originalQChatService = GetCurrentQChatService();
+            _extendedQChatRule = null;
+            ExtendQChatRule(rules, newOriginal);
+            return;
+        }
+
+        if (currentExtended != null && !rules.Contains(currentExtended))
+            _extendedQChatRule = null; // 随模块销毁令牌自动注销
+
+        if (currentOriginal != null && !rules.Contains(currentOriginal))
+        {
+            // 官方 QChat 已卸载/热重载且尚未注册新规则：移除旧扩展规则，绝不留下幽灵规则
+            if (_extendedQChatRule != null)
+                rules.Remove(_extendedQChatRule);
+            _originalQChatRule = null;
+            _originalQChatService = null;
+            _extendedQChatRule = null;
+        }
+        else if (currentOriginal != null && _extendedQChatRule == null && rules.Contains(currentOriginal))
+        {
+            // 扩展规则被外部清理但原规则仍在：重新扩展
+            ExtendQChatRule(rules, currentOriginal);
+        }
+    }
 
     protected override Task OnStart()
     {
@@ -1112,35 +1306,11 @@ public class QQEnhanceModule(
                     string.Equals(r.Name, "QChatService", StringComparison.OrdinalIgnoreCase));
                 if (_originalQChatRule != null)
                 {
-                    MessageReplyRule orig = _originalQChatRule;
-                    string[] qqEnhanceFunctions = [
-                        "ReplyRecent", "ForwardRecent", "SendForwardById", "SendForwardNew",
-                        "SendMusicCard", "QGetMessages", "SetEmojiRecent", "DeleteMsgRecent",
-                        "SendQQLikes", "PokeGroupMember", "PokePrivateMember", "PokeBack", "GroupBan"
-                    ];
-                    rules.Remove(orig);
-                    _extendedQChatRule = new MessageReplyRule {
-                        Name = orig.Name,
-                        InputMatching = orig.InputMatching,
-                        OutputMatching = output => orig.OutputMatching(output) ||
-                            qqEnhanceFunctions.Any(f => output.Contains(f, StringComparison.OrdinalIgnoreCase)),
-                        CorrectionMessage = orig.CorrectionMessage
-                    };
-                    messageFilterService.AddMessageReplyRule(_extendedQChatRule, DestroyCancellationToken);
-                    // 自检：规则确实进去了才宣称成功（官方改了内部实现时能一眼看出来，而不是静默失效）
-                    bool applied = messageFilterService.MessageReplyRules.Any(r =>
-                        string.Equals(r.Name, orig.Name, StringComparison.OrdinalIgnoreCase) &&
-                        r.OutputMatching("QQEnhance-SendMusicCard-探测"));
-                    if (applied)
-                        logger.LogInformation("QQ增强：已扩展QChat回复格式规则，使用QQ增强函数回复不再触发格式纠正（自检通过）");
-                    else
-                        logger.LogWarning("QQ增强：回复格式规则替换未生效（官方 MessageFilter 实现可能已变化）——" +
-                            "使用本插件函数回复时可能仍被纠正，不影响其它功能");
+                    _originalQChatService = GetCurrentQChatService();
+                    ExtendQChatRule(rules, _originalQChatRule);
                 }
                 else
-                {
                     logger.LogWarning("QQ增强：未找到官方 QChatService 回复格式规则（官方可能已改名），使用QQ增强函数回复时可能仍会触发格式纠正");
-                }
             }
             else
             {
@@ -1152,21 +1322,15 @@ public class QQEnhanceModule(
             logger.LogWarning(e, "扩展QChat回复格式规则失败（不影响其他功能）");
         }
 
-        // 把本插件的事件订阅移到委托链末尾：官方 QChat 的 OnEventReceived 是 async void，且 poke 分支全程同步
-        // （无 await），排在它之后才能在同一轮派发里、官方刚把回执写进缓冲后就摘掉它
-        try
+        // QChat v5.8+ 在 OnStart 里异步建立连接，这里只做一次对齐；真正订阅在 OnUpdate 持续确保。
+        EnsureBackendSubscription();
+        // 旧版 QChat 的 oneBotClient 在 OnAwake 就已存在；尽量把本插件订阅移到委托链末尾，
+        // 让官方先处理 poke/notice，再做戳回执摘除。OnUpdate 还会再兜底排序一次。
+        OneBotClient? startClient = GetClient();
+        if (startClient != null)
         {
-            OneBotClient? client = GetClient();
-            if (client != null)
-            {
-                client.EventReceived -= OnEventReceived;
-                client.EventReceived += OnEventReceived;
-                logger.LogDebug("QQ增强：事件订阅已移至委托链末尾（确保晚于官方处理，便于摘除我方戳回执）");
-            }
-        }
-        catch (Exception e)
-        {
-            logger.LogWarning(e, "调整事件订阅顺序失败（不影响其他功能；戳回执改为延时摘除）");
+            startClient.EventReceived -= OnEventReceived;
+            startClient.EventReceived += OnEventReceived;
         }
         return Task.CompletedTask;
     }
@@ -1174,15 +1338,51 @@ public class QQEnhanceModule(
     /// <summary>每个 tick 兜一次“摘除戳回执”（见 SweepPokeEchoDrops）</summary>
     protected override Task OnUpdate()
     {
+        EnsureBackendSubscription();
+        if (!_eventOrderFixed && _subscribedClient != null)
+        {
+            _subscribedClient.EventReceived -= OnEventReceived;
+            _subscribedClient.EventReceived += OnEventReceived;
+            _eventOrderFixed = true;
+        }
+        if (_botNickname == null)
+        {
+            OneBotClient? client = GetClient();
+            if (client != null)
+                _ = FetchBotNicknameAsync(client);
+        }
+        EnsureQChatRuleExtension();
+        ApplySocialPrompt();
+        PruneTransientState();
         SweepPokeEchoDrops();
         return Task.CompletedTask;
     }
 
+    /// <summary>清理只在短期内有意义的戳相关状态，防止长期运行时字典/列表无界增长。</summary>
+    private void PruneTransientState()
+    {
+        DateTime now = DateTime.Now;
+        lock (_pokeLock)
+        {
+            foreach (string key in _pendingPokes
+                         .Where(kv => (now - kv.Value.Time) > PokeRequestTtl)
+                         .Select(kv => kv.Key).ToList())
+                _pendingPokes.Remove(key);
+            _pokeEchoStrips.RemoveAll(e => (now - e.Time).TotalSeconds > 30);
+            _recentOutgoingPokes.RemoveAll(p => (now - p.Time).TotalMinutes > 2);
+        }
+    }
+
     protected override Task OnDestroy()
     {
-        OneBotClient? client = GetClient();
-        if (client != null)
-            client.EventReceived -= OnEventReceived;
+        if (_subscribedClient != null)
+        {
+            _subscribedClient.EventReceived -= OnEventReceived;
+            _subscribedClient = null;
+        }
+        OneBotClient? active = GetClient();
+        if (active != null)
+            active.EventReceived -= OnEventReceived;
 
         ChatBot.ChatSent -= OnChatSent;
         ChatBot.ChatOver -= OnChatOver;
@@ -1191,18 +1391,35 @@ public class QQEnhanceModule(
 
         // 恢复官方QChat纠错规则（OnStart 中替换过）——只移除本插件添加的那条扩展规则，
         // 不按名字批量删除，避免误删官方或其它插件在此期间注册的同名规则
-        if (_originalQChatRule != null &&
-            messageFilterService.MessageReplyRules is List<MessageReplyRule> restoreRules)
+        if (messageFilterService.MessageReplyRules is List<MessageReplyRule> restoreRules)
         {
+            // 先无条件移除本插件添加的扩展规则；QChat 已销毁时绝不能再把官方规则加回成幽灵规则。
             if (_extendedQChatRule != null)
             {
                 if (!restoreRules.Remove(_extendedQChatRule))
                     logger.LogDebug("QQ增强：扩展版QChat回复格式规则已不在列表中（可能已随模块销毁自动注销）");
                 _extendedQChatRule = null;
             }
-            if (!restoreRules.Any(r => ReferenceEquals(r, _originalQChatRule)))
+            QChatService currentQChat = GetCurrentQChatService();
+            bool currentQChatCanceled;
+            try { currentQChatCanceled = currentQChat.DestroyCancellationToken.IsCancellationRequested; }
+            catch { currentQChatCanceled = true; }
+            bool sameQChatInstance = ReferenceEquals(currentQChat, _originalQChatService);
+            bool hasNewerQChatRule = restoreRules.Any(r =>
+                string.Equals(r.Name, "QChatService", StringComparison.OrdinalIgnoreCase) &&
+                !ReferenceEquals(r, _extendedQChatRule) &&
+                !ReferenceEquals(r, _originalQChatRule));
+            if ((hasNewerQChatRule || !sameQChatInstance || currentQChatCanceled) &&
+                _originalQChatRule != null)
+                restoreRules.Remove(_originalQChatRule); // 清掉旧官方规则，只保留热重载后的新规则
+            if (_originalQChatRule != null &&
+                sameQChatInstance &&
+                !currentQChatCanceled &&
+                !hasNewerQChatRule &&
+                !restoreRules.Any(r => ReferenceEquals(r, _originalQChatRule)))
                 restoreRules.Add(_originalQChatRule);
             _originalQChatRule = null;
+            _originalQChatService = null;
         }
 
         lock (_typingLock)
@@ -1269,7 +1486,7 @@ public class QQEnhanceModule(
     {
         if (messageType == "group") return true;
         if (messageType == "private") return false;
-        if (qChatService.GroupStates.ContainsKey(id)) return true;
+        if (GetCurrentQChatService().GroupStates.ContainsKey(id)) return true;
         if (_liveMessages.Any(m => m.GroupId == id)) return true;
         if (_liveMessages.Any(m => m.GroupId == 0 && m.PeerId == id)) return false;
         var (ok, _) = await BackfillHistoryAsync(id, 0, 1);
@@ -1813,7 +2030,7 @@ public class QQEnhanceModule(
                 RecordSentMessage(sentId, isGroup ? scopeId : 0, isGroup ? 0 : scopeId, message);
             return null;  // 成功静默：不触发AI新一轮，避免多余的确认回复
         }
-        catch (TaskCanceledException)
+        catch (Exception e) when (e is TaskCanceledException or TimeoutException)
         {
             return "引用回复请求超时（10秒），可能已发送成功，请用 QGetMessages 确认，不要重复发送";
         }
@@ -1912,7 +2129,7 @@ public class QQEnhanceModule(
                     resId != 0 ? $"[CQ:forward,id={resId}]" : "[合并转发]");
             return (true, $"合并转发发送成功（{nodes.Count} 个节点{(resId != 0 ? $"，res_id={resId}" : "")}）。消息已实际发出，不要再用 QChat 重复确认");
         }
-        catch (TaskCanceledException)
+        catch (Exception e) when (e is TaskCanceledException or TimeoutException)
         {
             return (false, "合并转发请求超时（10秒），可能已发送成功，请稍后确认，不要重复发送");
         }
@@ -2190,7 +2407,7 @@ public class QQEnhanceModule(
                 RecordSentMessage(sentId, isGroup ? targetId : 0, isGroup ? 0 : targetId, $"[分享卡 {host}]");
             // 成功静默：不触发新一轮确认回复
         }
-        catch (TaskCanceledException)
+        catch (Exception e) when (e is TaskCanceledException or TimeoutException)
         {
             interactor.Poke("分享卡发送超时（10秒未收到协议端响应）。卡片可能已发出，请先用 QGetMessages 确认，不要重复发送");
         }
@@ -2575,7 +2792,7 @@ public class QQEnhanceModule(
                     RecordSentMessage(sentId, isGroup ? targetId : 0, isGroup ? 0 : targetId, $"[音乐 {pf}:{musicId}]");
                 return (true, false, "", attemptAt);
             }
-            catch (TaskCanceledException)
+            catch (Exception e) when (e is TaskCanceledException or TimeoutException)
             {
                 // 注意：超时只是"没收到 OneBot 回执"。record 需下载音频+转码，回执常迟于实际发送，
                 // 因此超时 ≠ 未发出（由调用方核验）
@@ -3293,7 +3510,7 @@ public class QQEnhanceModule(
                 RecordSentMessage(sentId, isGroup ? targetId : 0, isGroup ? 0 : targetId, $"[B站卡片 {bv}]");
             // 成功静默：不触发AI新一轮确认回复
         }
-        catch (TaskCanceledException)
+        catch (Exception e) when (e is TaskCanceledException or TimeoutException)
         {
             interactor.Poke("B站卡片请求超时（10秒未收到协议端响应）。卡片可能已发出，请先用 QGetMessages 确认，不要重复发送");
         }
@@ -3542,8 +3759,7 @@ public class QQEnhanceModule(
     /// <summary>网易云歌曲ID → 官方 outer 播放外链（302 到实际音频；协议端本地下载，不依赖第三方解析服务）</summary>
     private static string NeteaseOuterUrl(long id) => $"https://music.163.com/song/media/outer/url?id={id}.mp3";
 
-    /// <summary>旧：网易云歌曲ID → 第三方解析直链（已被 outer 外链取代，保留供参考/回退，当前无调用点）</summary>
-    [Obsolete("改用 NeteaseOuterUrl（outer 外链更稳）")]
+    /// <summary>网易云歌曲ID → 第三方解析直链（播放前会做真实可播校验；失败时回退 NeteaseOuterUrl）。</summary>
     private static async Task<string?> ResolveNcmUrlAsync(long id)
     {
         try
@@ -3609,6 +3825,16 @@ public class QQEnhanceModule(
         lock (_qgetLock)
         {
             DateTime now = DateTime.Now;
+            // 定期清掉长期不再查询的会话键，避免防抖字典随会话数无限增长。
+            if (_qgetTimes.Count > 64)
+            {
+                foreach (var pair in _qgetTimes)
+                {
+                    pair.Value.RemoveAll(t => (now - t).TotalSeconds > 15);
+                    if (pair.Value.Count == 0)
+                        _qgetTimes.TryRemove(pair.Key, out _);
+                }
+            }
             var times = _qgetTimes.GetOrAdd(scopeKey, _ => new List<DateTime>());
             times.RemoveAll(t => (now - t).TotalSeconds > 15);
             if (times.Count >= 2)
@@ -3815,8 +4041,8 @@ public class QQEnhanceModule(
                     targetId = pokeEvent.TargetId;
 
                 // NapCat 私聊戳的 user_id 恒为“会话对端”（源码 api/msg.ts 传 msg.peerUid），与谁戳谁无关；
-                // 方向信息只在扩展字段 sender_id 里（框架事件模型未映射，从 RawJson 读）
-                long senderId = TryReadSenderId(noticeEvent.RawJson);
+                // 方向信息在 sender_id：v5.8+ 已映射为 OneBotPokeEvent.SenderId，旧版从 RawJson 读（反射兼容两版）
+                long senderId = TryReadPokeSenderId(oneBotEvent, noticeEvent);
 
                 logger.LogDebug("poke通知原文：user_id={User} sender_id={Sender} target_id={Target} self_id={Self} group_id={Group}",
                     noticeEvent.UserId, senderId, targetId, noticeEvent.SelfId, noticeEvent.GroupId);
@@ -3880,6 +4106,17 @@ public class QQEnhanceModule(
                 {
                     lock (_pokeLock)
                     {
+                        DateTime nowPoke = DateTime.Now;
+                        // 防刷窗口字典同样只保留活跃会话，避免长期运行累积大量一次性 (用户,群) 键。
+                        if (_pokeFlood.Count > 64)
+                        {
+                            foreach (var pair in _pokeFlood.ToList())
+                            {
+                                pair.Value.RemoveAll(t => (nowPoke - t).TotalSeconds > limitWin);
+                                if (pair.Value.Count == 0)
+                                    _pokeFlood.Remove(pair.Key);
+                            }
+                        }
                         var key = (noticeEvent.UserId, noticeEvent.GroupId);
                         if (!_pokeFlood.TryGetValue(key, out var list))
                         {
@@ -3931,7 +4168,7 @@ public class QQEnhanceModule(
 
     private async Task<string> GetGroupNameAsync(long groupId)
     {
-        if (qChatService.GroupStates.TryGetValue(groupId, out var state) && !string.IsNullOrEmpty(state.Name))
+        if (GetCurrentQChatService().GroupStates.TryGetValue(groupId, out var state) && !string.IsNullOrEmpty(state.Name))
             return state.Name!;
 
         OneBotClient? client = GetClient();
@@ -4049,9 +4286,10 @@ public class QQEnhanceModule(
             long botId = GetClient()?.BotId ?? 0;
             if (botId != 0 && !string.IsNullOrEmpty(uin) && uin != botId.ToString() &&
                 (message.Contains($"的回复]@{botId}") || message.Contains($"@{botId}") ||
-                 message.Contains($"对\"{botId}：")))
+                 message.Contains($"对\"{botId}：") || message.Contains($"对“{botId}：")))
             {
-                bool quoted = message.Contains($"的回复]@{botId}") || message.Contains($"对\"{botId}：");
+                bool quoted = message.Contains($"的回复]@{botId}") ||
+                    message.Contains($"对\"{botId}：") || message.Contains($"对“{botId}：");
                 string reason = quoted ? "引用了你的消息" : "@了你";
                 hint += $"（{nick}{reason}，回应时可用上面的 ReplyRecent 参数引用TA这条）";
             }
@@ -4063,6 +4301,7 @@ public class QQEnhanceModule(
 
     private void OnChatSent(string message)
     {
+        if (!Configuration.TypingIndicatorEnabled || ShouldDelegate()) return;
         var match = Regex.Match(message, @"\[私聊消息\((\d+)");
         if (!match.Success) return;
 
@@ -4103,12 +4342,13 @@ public class QQEnhanceModule(
 
     private async Task RunTypingLoopAsync(long userId, CancellationTokenSource cts)
     {
-        OneBotClient? client = GetClient();
-        if (client == null) return;
         CancellationToken ct = cts.Token;
 
         try
         {
+            OneBotClient? client = GetClient();
+            if (client == null) return;
+
             await Task.Delay(TimeSpan.FromSeconds(Configuration.TypingDelaySeconds), ct);
 
             var startTime = DateTime.Now;
@@ -4134,6 +4374,7 @@ public class QQEnhanceModule(
                 if (_typingCts.TryGetValue(userId, out CancellationTokenSource? cur) && cur == cts)
                     _typingCts.Remove(userId);
             }
+            cts.Dispose();
         }
     }
 }
